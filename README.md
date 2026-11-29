@@ -1,115 +1,64 @@
-[![Build and test](https://github.com/Gaius-Augustus/Augustus/workflows/Build%20and%20test/badge.svg)](https://github.com/Gaius-Augustus/Augustus/actions?query=workflow%3A"Build+and+test") ![GitHub all releases](https://img.shields.io/github/downloads/gaius-augustus/augustus/total)
+# BriardGene 0.1.0rc1
 
-# Gene Prediction with AUGUSTUS
+BriardGene is Kairyu Bio's `Canidae` DNA genome annotation `optimized-flavor` of upstream `Gaius-Augustus/Augustus v3.6.0` (commit `ed9e443d3de87d17715a2edad19de4a39ad4e097`), distributed under the **Artistic License** (`src/LICENSE.TXT`).
 
-[INTRODUCTION](#introduction)  
-[INSTALLATION](#installation)  
-[RUNNING AUGUSTUS](docs/RUNNING-AUGUSTUS.md)  
-[WEB-SERVER](#web-server)  
-[COMPARATIVE GENE PREDICTION](docs/README-cgp.md)  
-[AUTHORS AND CONTACT](docs/CONTACT.md)  
-[REFERENCES](#references-and-documentation)  
-[LICENSES](#licenses)  
+BriardGene keeps the AUGUSTUS `v3.6.0` HMM/CRF dynamic programming, splice-site scoring, and gene-model selection completely unmodified. Every predicted gene boundary, exon coordinate, intron chain, CDS reading frame, posterior score, coding sequence, and protein translation matches single-threaded stock `augustus v3.6.0` with `0` diffs.
 
-# INTRODUCTION
+## What BriardGene adds over standard AUGUSTUS v3.6.0
 
-AUGUSTUS is a program to find genes and their structures in one or more genomes. [More ...](docs/ABOUT.md)
+1. **Automatic `AUGUSTUS_CONFIG_PATH` resolution on macOS and Linux**: Upstream `AUGUSTUS v3.6.0` fails on macOS when `AUGUSTUS_CONFIG_PATH` is unset because `findLocationOfSelfBinary()` in `src/properties.cc` returns the executable path without resolving symlinks or locating the sibling `config/` directory. BriardGene fixes `findLocationOfSelfBinary()` in `briardgene-augustus` and also auto-resolves `config/` in the `briardgene` CLI relative to the install or `dist/` directory.
+2. **Portable zero-Boost, zero-MySQL `-O3` build**: `common.mk` defaults `COMPGENEPRED`, `SQLITE`, `MYSQL`, and `ZIPINPUT` to `false` (all remain overridable on the `make` command line), so `make briardgene` compiles cleanly with `-O3` on macOS ARM64 (`macos-15`), Linux ARM64 (`ubuntu-24.04-arm`), and Linux x86_64 (`ubuntu-24.04`) using only a C++11 compiler and Python 3.
+3. **Deterministic multi-contig parallel runner (`-T` / `--threads <N>`)**: `briardgene` streams multi-contig FASTA inputs across up to `N` parallel `briardgene-augustus` worker processes using longest-first scheduling, merges outputs in exact input contig order, rewrites sequence numbers (`1..M`), and renumbers sequential `g1, g2, ...` (and `--uniqueGeneId=true` `<seqname>.gN`) gene IDs identically to single-threaded `augustus v3.6.0`.
+4. **Advisory `--memory-budget <SIZE>` concurrency cap**: Parses human sizes (`512M`, `2G`, `4G`, `8G`), estimates per-worker AUGUSTUS working set (`max(300 MiB, min(max_contig_bp, maxDNAPieceSize) * 750 B + 20 MiB)` plus `64 MiB` coordinator reserve), and caps active workers so multi-contig runs stay inside `8 / 16 / 32 GiB` memory tiers without OOM.
+5. **Transparent `.fa.gz` and `stdin` (`-`) input streaming**: Upstream `augustus v3.6.0` built without Boost (`ZIPINPUT=false`) cannot read gzipped FASTA files and rejects `stdin` (`-`). `briardgene` detects gzip magic bytes (`0x1f 0x8b`) and streams `.fa.gz` and plain or gzipped `stdin` cleanly across single-process and parallel runs.
+6. **Deterministic single-process escape hatch (`BRIARDGENE_FORCE_SINGLE=1`)**: Forces single-process execution on `briardgene-augustus` while retaining auto-config resolution and transparent `.fa.gz` decompression.
 
-For the annotation of a whole genome with RNA-Seq and/or protein evidence, the [BRAKER](https://github.com/Gaius-Augustus/BRAKER) pipeline trains AUGUSTUS for the species and runs it automatically.
+## Build and install
 
-# INSTALLATION
+```bash
+# Build bin/briardgene-augustus, bin/augustus (Standard Version name), and bin/briardgene
+make briardgene -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
 
-## Windows
-Windows users can use the Windows Subsystem for Linux (WSL) to install AUGUSTUS exactly as described below for Linux. How to set up the WSL for AUGUSTUS is described [here](docs/AUGUSTUS-ON-WINDOWS.md).
+# Optional: stage standalone binaries into a dist directory
+make install-dist DIST_DIR=../dist
+```
 
-## Ubuntu or Debian
+To enable optional upstream features when system libraries are available:
 
-    sudo apt install augustus augustus-data augustus-doc
+```bash
+make augustus COMPGENEPRED=true ZIPINPUT=true SQLITE=true MYSQL=true
+```
 
-## Conda
+## Usage
 
-    conda install -c conda-forge -c bioconda augustus
+```bash
+# Multi-contig parallel annotation (no AUGUSTUS_CONFIG_PATH needed)
+./bin/briardgene -T 8 --species=human --gff3=on genome.fa > predictions.gff3
 
-The packages of Ubuntu, Debian and [Bioconda](https://bioconda.github.io/recipes/augustus/README.html) are maintained by others and may contain an older version than the latest [release](https://github.com/Gaius-Augustus/Augustus/releases).
+# Advisory memory budget for an 8 GiB or 16 GiB workstation
+./bin/briardgene -T 8 --memory-budget 2G --species=human --gff3=on genome.fa.gz > predictions.gff3
 
-## Docker
+# Deterministic single-process fallback
+BRIARDGENE_FORCE_SINGLE=1 ./bin/briardgene -T 8 --species=human --gff3=on genome.fa > predictions.gff3
 
-Create a docker image from [Dockerfile](Dockerfile) using:
+# Version and help
+./bin/briardgene --version
+./bin/briardgene --help
+```
 
-    git clone https://github.com/Gaius-Augustus/Augustus.git
-    cd Augustus
-    docker build -t augustus .
+All standard AUGUSTUS `--option=value` flags (`--species`, `--gff3`, `--outfile`, `--errfile`, `--hintsfile`, `--strand`, `--UTR`, `--protein`, `--codingseq`, `--uniqueGeneId`, `--softmasking`, etc.) pass through unchanged to `briardgene-augustus`.
 
-## Singularity
+## Verification
 
-Create a Singularity Image File from the [Singularity Definition File](Singularity.def) using
+Run the differential parity suite comparing single-threaded stock `augustus v3.6.0` against `briardgene` (`-T 1`, `-T 4`, `-T 8`, `--memory-budget 2G`, `--memory-budget 512M`, `.fa.gz`, gzipped `stdin`, GTF, `--uniqueGeneId=true`, `BRIARDGENE_FORCE_SINGLE=1`, direct `briardgene-augustus` auto-config, and a 1-bp drift negative control):
 
-    git clone https://github.com/Gaius-Augustus/Augustus.git
-    cd Augustus
-    singularity build augustus.sif Singularity.def
+```bash
+python3 tests/ci_briardgene_parity.py \
+  --stock /path/to/stock-augustus \
+  --briardgene ./bin/briardgene \
+  --config ./config
+```
 
-## Building AUGUSTUS from source
+## Upstream Standard Version and license
 
-See [INSTALL.md](docs/INSTALL.md) for details.
-
-Download source code from github and compile:
-
-    git clone https://github.com/Gaius-Augustus/Augustus.git
-    cd Augustus
-    make augustus
-
-After compilation has finished, the command bin/augustus should be executable and print a usage message. A first test run is
-
-    bin/augustus --species=human examples/example.fa
-
-For utilities use
-
-    make auxprogs
-
-
-### Install locally
-
-As a normal user, add the directory of the executables to the PATH environment variable, for example:
-
-    export PATH=~/Augustus/bin:~/Augustus/scripts:$PATH
-
-### Install globally
-
-You can install AUGUSTUS globally, if you have root privileges, for example:
-
-    sudo make install
-
-Alternatively, you can execute similar commands to those in the "install" section of the top-level Makefile to customize the global installation.
-
-### Optional: set environment variable AUGUSTUS_CONFIG_PATH
-
-If the environment variable AUGUSTUS_CONFIG_PATH is set, augustus and etraining will look there for the config directory that contains the configuration and parameter files, e.g. '~/Augustus/config'. You may want to add this line to a startup script (like ~/.bashrc).
-
-    export AUGUSTUS_CONFIG_PATH=/my_path_to_AUGUSTUS/Augustus/config/
-
-If this environment variable is not set, then the programs will look in the path ../config relative to the directory in which the executable lies. As a third alternative, you can specify this directory on the command line when you run augustus:
---AUGUSTUS_CONFIG_PATH=/my_path_to_AUGUSTUS/Augustus/config/
-
-# WEB-SERVER
-
-AUGUSTUS can also be run through a web-interface at https://bioinf.uni-greifswald.de/augustus/ and a web service at https://bioinf.uni-greifswald.de/webaugustus/.
-
-# REFERENCES AND DOCUMENTATION
-
-Mario Stanke, Mark Diekhans, Robert Baertsch, David Haussler (2008).
-[Using native and syntenically mapped cDNA alignments to improve de novo gene finding](https://academic.oup.com/bioinformatics/article/24/5/637/202844). Bioinformatics, 24(5), pages 637–644, doi: 10.1093/bioinformatics/btn013
-
-For further references see [docs/REFERENCES.md](docs/REFERENCES.md)
-
-[3 book chapters with command line walkthroughs](https://math-inf.uni-greifswald.de/en/department/about-us/employees/prof-dr-mario-stanke-english/publications/#c302071)
-
-# LICENSES
-
-All source code, i.e.
-  - the AUGUSTUS source code (`src/*.cc`, `include/*.hh`)
-  - the scripts (`scripts/*`)
-  - the auxiliary programs (`auxprogs/`)
-  - the tree-parser (`src/scanner`, `src/parser`)
-  - the unit tests (`src/unittests`)
-
-is under the [Artistic License](src/LICENSE.TXT).
+BriardGene is derived from **AUGUSTUS v3.6.0** by Mario Stanke and contributors (`https://github.com/Gaius-Augustus/Augustus`, tag `v3.6.0`, commit `ed9e443d3de87d17715a2edad19de4a39ad4e097`). The unmodified upstream README is preserved in `README_UPSTREAM_AUGUSTUS.md`, the verbatim Artistic License is in `src/LICENSE.TXT`, and full third-party attribution is in `THIRD_PARTY_NOTICES.md`. Per Artistic License Sections 3(c) and 4(c), non-standard executables are named `briardgene` and `briardgene-augustus`, while `make briardgene` also provides the standard `bin/augustus` executable.

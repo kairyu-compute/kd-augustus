@@ -1,0 +1,860 @@
+#!/usr/bin/env python3
+"""BriardGene 0.1.0rc1 CLI wrapper and deterministic multi-contig parallel runner.
+
+BriardGene is Kairyu Bio's Canidae DNA Genome Annotation optimized-flavor of
+upstream AUGUSTUS v3.6.0 (Mario Stanke & AUGUSTUS contributors, Artistic License).
+
+Key capabilities added around the unmodified AUGUSTUS v3.6.0 prediction engine:
+  - Automatic AUGUSTUS_CONFIG_PATH discovery relative to the install/dist tree
+  - Deterministic multi-contig parallelization (-T / --threads <N>) with exact
+    input contig ordering and sequential g1, g2, ... (and uniqueGeneId) renumbering
+  - Advisory --memory-budget <SIZE> concurrency governor calibrated for 8/16/32 GiB tiers
+  - Transparent .fa.gz and stdin (-) input streaming without Boost iostreams
+  - BRIARDGENE_FORCE_SINGLE=1 deterministic single-process escape hatch
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import gzip
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import BinaryIO, Iterable, TextIO
+
+BRIARDGENE_VERSION = "0.1.0rc1"
+AUGUSTUS_VERSION = "3.6.0"
+
+MIB = 1024 * 1024
+BASE_WORKER_BYTES = 300 * MIB
+COORDINATOR_RESERVE_BYTES = 64 * MIB
+DP_BYTES_PER_BP = 750
+MODEL_OVERHEAD_BYTES = 20 * MIB
+DEFAULT_MAX_DNA_PIECE_SIZE = 2_000_000
+
+SIZE_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([kmgt]?i?b?)?\s*$", re.IGNORECASE)
+ATTR_KEYS = ("ID=", "Parent=", 'transcript_id "', 'gene_id "')
+
+HELP_TEXT = f"""BriardGene {BRIARDGENE_VERSION} (Kairyu Bio optimized-flavor of AUGUSTUS {AUGUSTUS_VERSION}, Artistic License)
+
+Usage:
+  briardgene [briardgene options] --species=<species> [augustus options] <query.fa | query.fa.gz | ->
+
+BriardGene options:
+  -T, --threads <N>         Number of parallel contig workers (default: 1; alias: --cpus=<N>)
+  --memory-budget <SIZE>    Advisory RAM ceiling (e.g. 512M, 2G, 4G, 8G) capping active workers
+  -v, --version             Print BriardGene and AUGUSTUS engine versions
+  -h, --help                Show this help message
+
+Environment variables:
+  AUGUSTUS_CONFIG_PATH      Optional; auto-resolved relative to briardgene when unset
+  BRIARDGENE_FORCE_SINGLE=1 Force deterministic single-process execution (disables partitioning)
+  BRIARDGENE_AUGUSTUS_BIN   Optional explicit path to briardgene-augustus engine binary
+
+All other --option=value flags (--species, --gff3=on, --outfile=..., --errfile=...,
+--hintsfile=..., --strand=..., --protein=on, --codingseq=on, --uniqueGeneId=true, etc.)
+are passed verbatim to the unmodified AUGUSTUS {AUGUSTUS_VERSION} prediction engine.
+
+Upstream attribution:
+  AUGUSTUS ({AUGUSTUS_VERSION}) by Mario Stanke and contributors
+  https://github.com/Gaius-Augustus/Augustus (Artistic License, see src/LICENSE.TXT)
+"""
+
+VERSION_TEXT = (
+    f"BriardGene {BRIARDGENE_VERSION} "
+    f"(Kairyu Bio optimized-flavor of AUGUSTUS {AUGUSTUS_VERSION}, Artistic License)\n"
+    f"Engine: AUGUSTUS ({AUGUSTUS_VERSION}) - Mario Stanke & AUGUSTUS contributors "
+    f"(https://github.com/Gaius-Augustus/Augustus)\n"
+)
+
+
+@dataclass
+class ContigTask:
+    index: int
+    name: str
+    length: int
+    fa_path: Path
+
+
+@dataclass
+class ParsedArgs:
+    threads: int
+    memory_budget_bytes: int | None
+    show_help: bool
+    show_version: bool
+    query_file: str | None
+    query_from_flag: bool
+    outfile: str | None
+    errfile: str | None
+    explicit_config_path: str | None
+    unique_gene_id: bool
+    max_dna_piece_size: int
+    force_passthrough: bool
+    augustus_args: list[str]
+
+
+def parse_size_bytes(raw: str) -> int:
+    m = SIZE_RE.match(raw)
+    if not m:
+        raise ValueError(f"Invalid --memory-budget size: {raw!r} (expected e.g. 512M, 2G, 4G)")
+    value = float(m.group(1))
+    unit = (m.group(2) or "b").lower()
+    if unit in ("", "b"):
+        mult = 1
+    elif unit in ("k", "kb", "kib"):
+        mult = 1024
+    elif unit in ("m", "mb", "mib"):
+        mult = 1024**2
+    elif unit in ("g", "gb", "gib"):
+        mult = 1024**3
+    elif unit in ("t", "tb", "tib"):
+        mult = 1024**4
+    else:
+        raise ValueError(f"Unsupported --memory-budget unit in {raw!r}")
+    total = int(value * mult)
+    if total <= 0:
+        raise ValueError(f"--memory-budget must be positive, got {raw!r}")
+    return total
+
+
+def parse_bool_flag(val: str) -> bool:
+    return val.strip().lower() in ("1", "true", "on", "yes")
+
+
+def parse_cli_args(argv: list[str]) -> ParsedArgs:
+    threads = 1
+    memory_budget_bytes: int | None = None
+    show_help = False
+    show_version = False
+    query_file: str | None = None
+    query_from_flag = False
+    outfile: str | None = None
+    errfile: str | None = None
+    explicit_config_path: str | None = None
+    unique_gene_id = False
+    max_dna_piece_size = DEFAULT_MAX_DNA_PIECE_SIZE
+    force_passthrough = False
+    augustus_args: list[str] = []
+    positionals: list[str] = []
+
+    i = 0
+    n = len(argv)
+    while i < n:
+        arg = argv[i]
+        if arg in ("-h", "--help"):
+            show_help = True
+            i += 1
+            continue
+        if arg in ("-v", "--version"):
+            show_version = True
+            i += 1
+            continue
+        if arg in ("-T", "--threads", "--cpus"):
+            if i + 1 >= n:
+                raise ValueError(f"Missing value after {arg}")
+            threads = int(argv[i + 1])
+            if threads < 1:
+                raise ValueError(f"{arg} must be >= 1, got {threads}")
+            i += 2
+            continue
+        if arg.startswith("-T=") or arg.startswith("--threads=") or arg.startswith("--cpus="):
+            val = arg.split("=", 1)[1]
+            threads = int(val)
+            if threads < 1:
+                raise ValueError(f"Thread count must be >= 1, got {threads}")
+            i += 1
+            continue
+        if len(arg) > 2 and arg.startswith("-T") and arg[2:].isdigit():
+            threads = int(arg[2:])
+            if threads < 1:
+                raise ValueError(f"-T must be >= 1, got {threads}")
+            i += 1
+            continue
+        if arg == "--memory-budget":
+            if i + 1 >= n:
+                raise ValueError("Missing value after --memory-budget")
+            memory_budget_bytes = parse_size_bytes(argv[i + 1])
+            i += 2
+            continue
+        if arg.startswith("--memory-budget="):
+            memory_budget_bytes = parse_size_bytes(arg.split("=", 1)[1])
+            i += 1
+            continue
+
+        if arg == "-":
+            positionals.append(arg)
+            i += 1
+            continue
+
+        if arg.startswith("--"):
+            if "=" in arg:
+                key, val = arg[2:].split("=", 1)
+                if key == "outfile":
+                    outfile = val
+                elif key == "errfile":
+                    errfile = val
+                elif key == "AUGUSTUS_CONFIG_PATH":
+                    explicit_config_path = val
+                elif key == "queryfile":
+                    query_file = val
+                    query_from_flag = True
+                elif key == "uniqueGeneId":
+                    unique_gene_id = parse_bool_flag(val)
+                elif key == "maxDNAPieceSize":
+                    try:
+                        parsed_piece = int(val)
+                        if parsed_piece > 0:
+                            max_dna_piece_size = parsed_piece
+                    except ValueError:
+                        pass
+                elif key in (
+                    "predictionStart",
+                    "predictionEnd",
+                    "alnfile",
+                    "treefile",
+                    "trainFeatureFile",
+                    "speciesfilenames",
+                    "dbaccess",
+                ):
+                    force_passthrough = True
+                elif key == "species" and val == "help":
+                    force_passthrough = True
+            elif arg == "--paramlist":
+                force_passthrough = True
+            augustus_args.append(arg)
+            i += 1
+            continue
+
+        positionals.append(arg)
+        i += 1
+
+    if positionals:
+        if query_file is None:
+            query_file = positionals[-1]
+            # Keep any unexpected extra positionals so augustus raises its standard error
+            if len(positionals) > 1:
+                augustus_args.extend(positionals[:-1])
+                force_passthrough = True
+        else:
+            augustus_args.extend(positionals)
+            force_passthrough = True
+
+    return ParsedArgs(
+        threads=threads,
+        memory_budget_bytes=memory_budget_bytes,
+        show_help=show_help,
+        show_version=show_version,
+        query_file=query_file,
+        query_from_flag=query_from_flag,
+        outfile=outfile,
+        errfile=errfile,
+        explicit_config_path=explicit_config_path,
+        unique_gene_id=unique_gene_id,
+        max_dna_piece_size=max_dna_piece_size,
+        force_passthrough=force_passthrough,
+        augustus_args=augustus_args,
+    )
+
+
+def is_valid_config_dir(path: Path) -> bool:
+    return path.is_dir() and (path / "parameters" / "aug_cmdln_parameters.json").is_file()
+
+
+def locate_augustus_binary() -> Path:
+    env_bin = os.environ.get("BRIARDGENE_AUGUSTUS_BIN")
+    if env_bin:
+        p = Path(env_bin).expanduser().resolve()
+        if p.is_file() and os.access(p, os.X_OK):
+            return p
+        raise FileNotFoundError(f"BRIARDGENE_AUGUSTUS_BIN is not executable: {p}")
+
+    self_dir = Path(__file__).resolve().parent
+    candidates = [
+        self_dir / "briardgene-augustus",
+        self_dir.parent / "bin" / "briardgene-augustus",
+        self_dir / "augustus",
+        self_dir.parent / "bin" / "augustus",
+    ]
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+
+    which_bin = shutil.which("briardgene-augustus")
+    if which_bin:
+        return Path(which_bin)
+
+    raise FileNotFoundError(
+        "Could not locate briardgene-augustus binary next to briardgene or on PATH."
+    )
+
+
+def locate_config_path(explicit: str | None, aug_bin: Path) -> Path:
+    if explicit:
+        p = Path(explicit).expanduser().resolve()
+        if not is_valid_config_dir(p):
+            raise FileNotFoundError(f"Invalid --AUGUSTUS_CONFIG_PATH directory: {p}")
+        return p
+
+    env_cfg = os.environ.get("AUGUSTUS_CONFIG_PATH")
+    if env_cfg:
+        p = Path(env_cfg).expanduser().resolve()
+        if is_valid_config_dir(p):
+            return p
+
+    self_dir = Path(__file__).resolve().parent
+    bin_dir = aug_bin.resolve().parent
+    candidates = [
+        self_dir / "config",
+        self_dir.parent / "config",
+        self_dir.parent / "share" / "briardgene" / "config",
+        self_dir.parent / "repo" / "config",
+        bin_dir / "config",
+        bin_dir.parent / "config",
+        bin_dir.parent / "share" / "briardgene" / "config",
+        bin_dir.parent / "repo" / "config",
+    ]
+    for cand in candidates:
+        if is_valid_config_dir(cand):
+            return cand.resolve()
+
+    raise FileNotFoundError(
+        "Could not locate AUGUSTUS config directory. Set AUGUSTUS_CONFIG_PATH or pass "
+        "--AUGUSTUS_CONFIG_PATH=<dir>."
+    )
+
+
+def is_gzip_file(path: Path) -> bool:
+    with path.open("rb") as fh:
+        return fh.read(2) == b"\x1f\x8b"
+
+
+def detect_input_format(stream: BinaryIO) -> tuple[str, bytes]:
+    """Peek leading bytes to distinguish FASTA from GenBank."""
+    buf = stream.read(4096)
+    for raw_line in buf.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith(b">") or stripped.startswith(b";"):
+            return "fasta", buf
+        if stripped.startswith(b"LOCUS"):
+            return "genbank", buf
+        return "other", buf
+    return "empty", buf
+
+
+def iter_lines_from_prefix_and_stream(prefix: bytes, stream: BinaryIO) -> Iterable[bytes]:
+    pending = prefix
+    while True:
+        chunk = stream.read(1 << 20)
+        if not chunk:
+            if pending:
+                for line in pending.splitlines(keepends=True):
+                    yield line
+            break
+        data = pending + chunk
+        last_nl = data.rfind(b"\n")
+        if last_nl == -1:
+            pending = data
+            continue
+        ready = data[: last_nl + 1]
+        pending = data[last_nl + 1 :]
+        for line in ready.splitlines(keepends=True):
+            yield line
+
+
+def split_fasta_contigs(
+    prefix: bytes,
+    stream: BinaryIO,
+    tmpdir: Path,
+) -> tuple[list[ContigTask], bool]:
+    """Stream FASTA records to per-contig files; returns (tasks, has_duplicate_names)."""
+    tasks: list[ContigTask] = []
+    seen_names: set[str] = set()
+    has_dups = False
+    cur_fh: BinaryIO | None = None
+    cur_name = ""
+    cur_len = 0
+    cur_path: Path | None = None
+
+    try:
+        for raw_line in iter_lines_from_prefix_and_stream(prefix, stream):
+            if raw_line.startswith(b">"):
+                if cur_fh is not None and cur_path is not None:
+                    cur_fh.close()
+                    tasks.append(ContigTask(len(tasks), cur_name, cur_len, cur_path))
+                header = raw_line[1:].decode("utf-8", errors="replace").strip()
+                cur_name = header.split()[0] if header else f"seq{len(tasks) + 1}"
+                if cur_name in seen_names:
+                    has_dups = True
+                seen_names.add(cur_name)
+                cur_len = 0
+                cur_path = tmpdir / f"contig_{len(tasks)}.fa"
+                cur_fh = cur_path.open("wb")
+                cur_fh.write(raw_line)
+            else:
+                if cur_fh is not None:
+                    cur_fh.write(raw_line)
+                    if not raw_line.startswith(b";"):
+                        cur_len += len(raw_line.strip())
+        if cur_fh is not None and cur_path is not None:
+            cur_fh.close()
+            cur_fh = None
+            tasks.append(ContigTask(len(tasks), cur_name, cur_len, cur_path))
+    finally:
+        if cur_fh is not None:
+            cur_fh.close()
+
+    return tasks, has_dups
+
+
+def compute_effective_threads(
+    requested_threads: int,
+    num_contigs: int,
+    max_contig_bp: int,
+    budget_bytes: int | None,
+    max_dna_piece_size: int,
+) -> tuple[int, int | None]:
+    eff = max(1, min(requested_threads, max(1, num_contigs)))
+    if budget_bytes is None:
+        return eff, None
+    piece_bp = min(max_contig_bp, max_dna_piece_size)
+    est_worker = max(BASE_WORKER_BYTES, piece_bp * DP_BYTES_PER_BP + MODEL_OVERHEAD_BYTES)
+    avail = max(0, budget_bytes - COORDINATOR_RESERVE_BYTES)
+    budget_cap = max(1, avail // est_worker)
+    return min(eff, budget_cap), est_worker
+
+
+def shift_gene_id_at(line: str, pos: int, prefix: str, offset: int) -> tuple[str, int]:
+    """Match upstream augustus.cc shiftGeneId() semantics exactly."""
+    p = pos
+    if not line.startswith(prefix, p) and line.startswith("pp.", p):
+        p += 3
+    if not line.startswith(prefix, p):
+        return line, 0
+    d = p + len(prefix)
+    e = d
+    n = len(line)
+    while e < n and line[e].isdigit():
+        e += 1
+    if e == d or not (e == n or line[e] in (".", '"', ";")):
+        return line, 0
+    orig_id = int(line[d:e])
+    if offset == 0:
+        return line, orig_id
+    return f"{line[:d]}{orig_id + offset}{line[e:]}", orig_id
+
+
+def renumber_gff_line(line: str, prefix: str, offset: int) -> str:
+    """Shift AUGUSTUS feature identifiers in column 9 (GTF and GFF3)."""
+    p = line.find("\t")
+    if p == -1 or not line.startswith("AUGUSTUS\t", p + 1):
+        return line
+    tabs = 1
+    while tabs < 8:
+        p = line.find("\t", p + 1)
+        if p == -1:
+            return line
+        tabs += 1
+    col9 = p + 1
+    line, _ = shift_gene_id_at(line, col9, prefix, offset)
+    for key in ATTR_KEYS:
+        q = col9
+        klen = len(key)
+        while True:
+            q = line.find(key, q)
+            if q == -1:
+                break
+            if q == col9 or line[q - 1] in (";", " "):
+                line, _ = shift_gene_id_at(line, q + klen, prefix, offset)
+            q += klen
+    return line
+
+
+def split_worker_output_sections(lines: list[str]) -> tuple[list[str], list[str]]:
+    """Split a single-contig AUGUSTUS output into (preamble_lines, body_lines)."""
+    body_start = len(lines)
+    for idx, line in enumerate(lines):
+        if line.startswith("# ----- prediction on sequence number "):
+            if idx > 0 and lines[idx - 1] == "#\n":
+                body_start = idx - 1
+            else:
+                body_start = idx
+            break
+        if line.startswith("# Predicted genes for sequence number "):
+            body_start = idx
+            break
+
+    body_end = len(lines)
+    for idx in range(len(lines) - 1, body_start - 1, -1):
+        if lines[idx].startswith("# command line:"):
+            body_end = idx
+            break
+
+    return lines[:body_start], lines[body_start:body_end]
+
+
+def emit_renumbered_contig(
+    out_stream: TextIO,
+    body_lines: list[str],
+    seq_num: int,
+    seq_name: str,
+    unique_gene_id: bool,
+    gene_offset: int,
+) -> int:
+    prefix = f"{seq_name[:30]}.g" if unique_gene_id else "g"
+    max_gene_id = 0
+    in_genepart = False
+    seq_hdr_old = "# ----- prediction on sequence number 1 ("
+    seq_hdr_new = f"# ----- prediction on sequence number {seq_num} ("
+    pred_hdr_old = "# Predicted genes for sequence number 1 on "
+    pred_hdr_new = f"# Predicted genes for sequence number {seq_num} on "
+
+    for raw_line in body_lines:
+        has_nl = raw_line.endswith("\n")
+        line = raw_line[:-1] if has_nl else raw_line
+        if line.startswith(seq_hdr_old):
+            line = seq_hdr_new + line[len(seq_hdr_old) :]
+        elif not in_genepart and line.startswith(pred_hdr_old):
+            line = pred_hdr_new + line[len(pred_hdr_old) :]
+            in_genepart = True
+        elif in_genepart:
+            if line.startswith("# start gene "):
+                line, orig_id = shift_gene_id_at(line, 13, prefix, gene_offset)
+                if orig_id > max_gene_id:
+                    max_gene_id = orig_id
+            elif line.startswith("# end gene "):
+                line, _ = shift_gene_id_at(line, 11, prefix, gene_offset)
+            else:
+                line = renumber_gff_line(line, prefix, gene_offset)
+        out_stream.write(line + ("\n" if has_nl else ""))
+    return max_gene_id
+
+
+def strip_flags_for_worker(args: list[str]) -> list[str]:
+    out: list[str] = []
+    for a in args:
+        if a.startswith("--outfile=") or a.startswith("--errfile=") or a.startswith("--queryfile="):
+            continue
+        out.append(a)
+    return out
+
+
+def build_single_process_args(parsed: ParsedArgs, resolved_query: str | None) -> list[str]:
+    args: list[str] = []
+    for a in parsed.augustus_args:
+        if parsed.query_from_flag and a.startswith("--queryfile="):
+            if resolved_query is not None:
+                args.append(f"--queryfile={resolved_query}")
+            continue
+        args.append(a)
+    if resolved_query is not None and not parsed.query_from_flag:
+        args.append(resolved_query)
+    return args
+
+
+def materialize_to_temp_file(prefix: bytes, stream: BinaryIO, path: Path) -> None:
+    with path.open("wb") as out:
+        if prefix:
+            out.write(prefix)
+        shutil.copyfileobj(stream, out, length=1 << 20)
+
+
+def open_decoded_stream(query_file: str) -> tuple[BinaryIO, list[BinaryIO], bool]:
+    """Open plain file, gzipped file, or stdin (plain or gzipped) as a binary stream."""
+    handles: list[BinaryIO] = []
+    if query_file == "-":
+        raw = sys.stdin.buffer
+        magic = raw.peek(2)[:2] if hasattr(raw, "peek") else b""
+        if not magic:
+            data = raw.read()
+            import io
+
+            mem = io.BytesIO(data)
+            handles.append(mem)
+            if data[:2] == b"\x1f\x8b":
+                gz = gzip.GzipFile(fileobj=mem, mode="rb")
+                handles.append(gz)
+                return gz, handles, True
+            return mem, handles, True
+        if magic == b"\x1f\x8b":
+            gz = gzip.GzipFile(fileobj=raw, mode="rb")
+            handles.append(gz)
+            return gz, handles, True
+        return raw, handles, True
+
+    path = Path(query_file)
+    if not path.exists():
+        raise FileNotFoundError(f"Query file not found: {query_file}")
+    if is_gzip_file(path):
+        gz = gzip.open(path, "rb")
+        handles.append(gz)
+        return gz, handles, True
+    fh = path.open("rb")
+    handles.append(fh)
+    return fh, handles, False
+
+
+def main(argv: list[str]) -> int:
+    try:
+        parsed = parse_cli_args(argv)
+    except ValueError as exc:
+        print(f"briardgene: ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if parsed.show_version:
+        sys.stdout.write(VERSION_TEXT)
+        return 0
+    if parsed.show_help or not argv:
+        sys.stdout.write(HELP_TEXT)
+        return 0
+
+    try:
+        aug_bin = locate_augustus_binary()
+        cfg_dir = locate_config_path(parsed.explicit_config_path, aug_bin)
+    except FileNotFoundError as exc:
+        print(f"briardgene: ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    env = dict(os.environ)
+    env["AUGUSTUS_CONFIG_PATH"] = str(cfg_dir)
+
+    force_single = parse_bool_flag(os.environ.get("BRIARDGENE_FORCE_SINGLE", ""))
+
+    # Pure pass-through modes (help/paramlist/CGP/predictionStart/no query)
+    if parsed.force_passthrough or parsed.query_file is None:
+        cmd = [str(aug_bin), *build_single_process_args(parsed, parsed.query_file)]
+        os.execve(str(aug_bin), cmd, env)
+
+    query_str = parsed.query_file
+    assert query_str is not None
+    query_is_stdin = query_str == "-"
+    query_is_gz = False
+    if not query_is_stdin:
+        qp = Path(query_str)
+        if not qp.exists():
+            print(f"briardgene: ERROR: Query file not found: {query_str}", file=sys.stderr)
+            return 1
+        query_is_gz = is_gzip_file(qp)
+
+    # Fast zero-overhead single-process path for plain uncompressed inputs
+    if (force_single or parsed.threads == 1) and not query_is_gz and not query_is_stdin:
+        cmd = [str(aug_bin), *build_single_process_args(parsed, query_str)]
+        os.execve(str(aug_bin), cmd, env)
+
+    with tempfile.TemporaryDirectory(prefix="briardgene_") as td:
+        tmpdir = Path(td)
+        try:
+            stream, handles, needs_materialize = open_decoded_stream(query_str)
+        except OSError as exc:
+            print(f"briardgene: ERROR: {exc}", file=sys.stderr)
+            return 1
+
+        try:
+            fmt, prefix = detect_input_format(stream)
+
+            # Single-process fallback for force_single, -T 1, or non-FASTA formats
+            if force_single or parsed.threads == 1 or fmt != "fasta":
+                if needs_materialize:
+                    mat_path = tmpdir / "input.fa"
+                    materialize_to_temp_file(prefix, stream, mat_path)
+                    target_query = str(mat_path)
+                else:
+                    target_query = query_str
+                cmd = [str(aug_bin), *build_single_process_args(parsed, target_query)]
+                res = subprocess.run(cmd, env=env)
+                return res.returncode
+
+            tasks, has_dups = split_fasta_contigs(prefix, stream, tmpdir)
+        finally:
+            for h in reversed(handles):
+                try:
+                    h.close()
+                except OSError:
+                    pass
+
+        if len(tasks) <= 1 or has_dups:
+            if has_dups:
+                print(
+                    "briardgene: WARNING: Duplicate contig names detected; running single-process for exact upstream semantics.",
+                    file=sys.stderr,
+                )
+            if query_is_gz or query_is_stdin:
+                # Reconstruct unified input from the split contig files
+                joined = tmpdir / "joined.fa"
+                with joined.open("wb") as out_fh:
+                    for t in tasks:
+                        with t.fa_path.open("rb") as in_fh:
+                            shutil.copyfileobj(in_fh, out_fh, length=1 << 20)
+                        t.fa_path.unlink(missing_ok=True)
+                target_query = str(joined)
+            else:
+                for t in tasks:
+                    t.fa_path.unlink(missing_ok=True)
+                target_query = query_str
+            cmd = [str(aug_bin), *build_single_process_args(parsed, target_query)]
+            res = subprocess.run(cmd, env=env)
+            return res.returncode
+
+        max_contig_bp = max(t.length for t in tasks)
+        eff_threads, est_worker = compute_effective_threads(
+            parsed.threads,
+            len(tasks),
+            max_contig_bp,
+            parsed.memory_budget_bytes,
+            parsed.max_dna_piece_size,
+        )
+
+        if parsed.memory_budget_bytes is not None and eff_threads < min(parsed.threads, len(tasks)):
+            assert est_worker is not None
+            print(
+                f"# BriardGene advisory --memory-budget: capped workers from {min(parsed.threads, len(tasks))} "
+                f"to {eff_threads} (est. {est_worker / MIB:.0f} MiB/worker for max contig {max_contig_bp:,} bp)",
+                file=sys.stderr,
+            )
+
+        if eff_threads == 1:
+            if query_is_gz or query_is_stdin:
+                joined = tmpdir / "joined.fa"
+                with joined.open("wb") as out_fh:
+                    for t in tasks:
+                        with t.fa_path.open("rb") as in_fh:
+                            shutil.copyfileobj(in_fh, out_fh, length=1 << 20)
+                        t.fa_path.unlink(missing_ok=True)
+                target_query = str(joined)
+            else:
+                for t in tasks:
+                    t.fa_path.unlink(missing_ok=True)
+                target_query = query_str
+            cmd = [str(aug_bin), *build_single_process_args(parsed, target_query)]
+            res = subprocess.run(cmd, env=env)
+            return res.returncode
+
+        worker_base_args = strip_flags_for_worker(parsed.augustus_args)
+        out_paths: dict[int, Path] = {}
+        err_texts: dict[int, str] = {}
+        active_procs: set[subprocess.Popen[bytes]] = set()
+
+        def handle_term(signum: int, _frame: object) -> None:
+            for p in list(active_procs):
+                try:
+                    p.terminate()
+                except OSError:
+                    pass
+            raise SystemExit(128 + signum)
+
+        old_sigint = signal.signal(signal.SIGINT, handle_term)
+        old_sigterm = signal.signal(signal.SIGTERM, handle_term)
+
+        def run_contig(task: ContigTask) -> tuple[int, Path, str, int]:
+            out_path = tmpdir / f"out_{task.index}.gff"
+            cmd = [
+                str(aug_bin),
+                *worker_base_args,
+                f"--outfile={out_path}",
+                str(task.fa_path),
+            ]
+            proc = subprocess.Popen(
+                cmd,
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            active_procs.add(proc)
+            try:
+                _, stderr_bytes = proc.communicate()
+                rc = proc.returncode
+            finally:
+                active_procs.discard(proc)
+                task.fa_path.unlink(missing_ok=True)
+            return task.index, out_path, stderr_bytes.decode("utf-8", errors="replace"), rc
+
+        # Longest-first scheduling minimizes tail latency on uneven contig sizes
+        schedule_order = sorted(tasks, key=lambda t: (-t.length, t.index))
+        first_failure: tuple[int, str, int] | None = None
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=eff_threads) as pool:
+                futures = [pool.submit(run_contig, t) for t in schedule_order]
+                for fut in concurrent.futures.as_completed(futures):
+                    idx, out_path, err_txt, rc = fut.result()
+                    out_paths[idx] = out_path
+                    if err_txt:
+                        err_texts[idx] = err_txt
+                    if rc != 0 and first_failure is None:
+                        first_failure = (idx, err_txt, rc)
+        finally:
+            signal.signal(signal.SIGINT, old_sigint)
+            signal.signal(signal.SIGTERM, old_sigterm)
+
+        if first_failure is not None:
+            idx, err_txt, rc = first_failure
+            print(
+                f"briardgene: ERROR: worker failed on contig {tasks[idx].name} (exit {rc}):\n{err_txt}",
+                file=sys.stderr,
+            )
+            return rc
+
+        # Emit worker stderr in deterministic contig order
+        if err_texts:
+            if parsed.errfile:
+                with Path(parsed.errfile).open("w", encoding="utf-8") as efh:
+                    for idx in range(len(tasks)):
+                        if idx in err_texts:
+                            efh.write(err_texts[idx])
+            else:
+                for idx in range(len(tasks)):
+                    if idx in err_texts:
+                        sys.stderr.write(err_texts[idx])
+        elif parsed.errfile:
+            Path(parsed.errfile).write_text("", encoding="utf-8")
+
+        # Merge and deterministically renumber contigs in exact input order
+        out_fh: TextIO
+        close_out = False
+        if parsed.outfile:
+            out_fh = Path(parsed.outfile).open("w", encoding="utf-8")
+            close_out = True
+        else:
+            out_fh = sys.stdout
+
+        try:
+            gene_offset = 0
+            for idx, task in enumerate(tasks):
+                out_path = out_paths[idx]
+                lines = out_path.read_text(encoding="utf-8").splitlines(keepends=True)
+                out_path.unlink(missing_ok=True)
+                preamble, body = split_worker_output_sections(lines)
+                if idx == 0:
+                    for pline in preamble:
+                        if pline.startswith("# Looks like ") and pline.endswith(" is in fasta format.\n"):
+                            out_fh.write(f"# Looks like {query_str} is in fasta format.\n")
+                        else:
+                            out_fh.write(pline)
+                max_gid = emit_renumbered_contig(
+                    out_fh,
+                    body,
+                    idx + 1,
+                    task.name,
+                    parsed.unique_gene_id,
+                    gene_offset,
+                )
+                gene_offset += max_gid
+
+            cmdline = " ".join([sys.argv[0], *argv])
+            out_fh.write("# command line:\n")
+            out_fh.write(f"# {cmdline}\n")
+        finally:
+            if close_out:
+                out_fh.close()
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

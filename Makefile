@@ -1,15 +1,36 @@
 #
 # Makefile for Augustus
 #
+# Modification notice (Artistic License Section 3):
+#   2026-11-29 | BriardGene 0.1.0rc1 (Kairyu Bio) | Added portable briardgene and
+#              | install-dist targets building bin/briardgene-augustus and bin/briardgene
+#              | alongside upstream bin/augustus.
 include common.mk
 
-.PHONY: all augustus auxprogs clean install release test unit_test pgo
+.PHONY: all augustus briardgene install-dist clean-briardgene auxprogs clean install release test unit_test pgo
 
 all: augustus auxprogs
 
 augustus:
 	mkdir -p bin
-	cd src && ${MAKE}
+	cd src && ${MAKE} augustus
+
+briardgene:
+	mkdir -p bin
+	cd src && ${MAKE} briardgene-augustus augustus
+	cp -f scripts/briardgene bin/briardgene
+	chmod +x bin/briardgene
+
+DIST_DIR ?= ../dist
+install-dist: briardgene
+	mkdir -p "$(DIST_DIR)"
+	cp -f bin/briardgene-augustus "$(DIST_DIR)/briardgene-augustus"
+	cp -f bin/briardgene "$(DIST_DIR)/briardgene"
+	chmod +x "$(DIST_DIR)/briardgene-augustus" "$(DIST_DIR)/briardgene"
+
+clean-briardgene:
+	rm -f bin/augustus bin/briardgene-augustus bin/briardgene
+	rm -f src/augustus src/briardgene-augustus src/*.o src/cxxflags
 
 # Profile-guided optimization (GCC 10 or later) of augustus and the other programs in src:
 # instrumented build, training runs on the example data, optimized build. Usage e.g.

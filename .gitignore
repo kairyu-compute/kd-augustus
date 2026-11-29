@@ -28,6 +28,7 @@ examples/cgp/out/
 include/ann.hh~
 src/ann.cc~
 src/augustus
+src/briardgene-augustus
 src/cxxflags
 src/espoca
 src/etraining

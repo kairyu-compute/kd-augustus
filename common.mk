@@ -1,17 +1,23 @@
 # Definitions common to all Makefiles
 # This file is included from other Makefiles in the augustus project.
+#
+# Modification notice (Artistic License Section 3):
+#   2026-11-29 | BriardGene 0.1.0rc1 (Kairyu Bio) | Defaulted ZIPINPUT, COMPGENEPRED,
+#              | SQLITE, and MYSQL to false via ?= for portable -O3 builds across
+#              | macOS ARM64, Linux ARM64, and Linux x86_64 without Boost or MySQL.
 AUGVERSION = 3.6.0
+BRIARDGENE_VERSION = 0.1.0rc1
 
-# set ZIPINPUT to false if you do not require input gzipped input genome files,
-# get compilation errors about the boost iostreams library or
-# the required libraries libboost-iostreams-dev and lib1g-dev are not available
-ZIPINPUT = true
+# set ZIPINPUT to true if you want native Boost iostreams gzip input inside augustus;
+# BriardGene defaults this to false and handles .fa.gz transparently in the briardgene CLI.
+ZIPINPUT ?= false
 
-# set COMPGENEPRED to false if you do not require the comparative gene prediction mode (CGP) or
-# the required libraries
-# libgsl-dev, libboost-all-dev, libsuitesparse-dev, liblpsolve55-dev, libmysql++-dev and libsqlite3-dev
-# are not available
-COMPGENEPRED = true
+# set COMPGENEPRED to true if you require comparative gene prediction mode (CGP)
+# and have libgsl-dev, libboost-all-dev, libsuitesparse-dev, liblpsolve55-dev,
+# libmysql++-dev, and libsqlite3-dev installed.
+COMPGENEPRED ?= false
+SQLITE ?= false
+MYSQL ?= false
 
 # Optional switches for a faster augustus, see docs/INSTALL.md. The results do not change.
 #

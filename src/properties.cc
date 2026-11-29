@@ -3,6 +3,12 @@
  *
  * License: Artistic License, see file LICENSE.TXT or
  *          https://opensource.org/licenses/artistic-license-1.0
+ *
+ * Modification notice (Artistic License Section 3):
+ *   2026-11-29 | BriardGene 0.1.0rc1 (Kairyu Bio) | Guarded Linux-only get_self()
+ *              | with #ifndef __APPLE__ and fixed findLocationOfSelfBinary() on
+ *              | macOS and Linux to resolve executable symlinks via realpath()
+ *              | and locate adjacent config directories cleanly.
  */
 
 #include "properties.hh"
@@ -12,9 +18,10 @@
 #include <fstream>     // for ifstream
 #include <sys/stat.h>  // for stat
 #include <iomanip>     // for setfill,setw
-#include <cstdlib>     // for getenv
+#include <cstdlib>     // for getenv, realpath
 #include <algorithm>   // for for_each
 #include <iostream>
+#include <vector>
 #include <unistd.h>
 #include <limits.h>
 
@@ -619,6 +626,7 @@ void Properties::setDefaultValues()
     }
 }
 
+#ifndef __APPLE__
 static char* get_self(void)
 {
     char *path = NULL;
@@ -635,7 +643,7 @@ static char* get_self(void)
             free(path);
             return NULL;
         }
-        if (pos < allocated - 1) {
+        if (pos < (ssize_t)(allocated - 1)) {
             break;
         }
         free(path);
@@ -643,38 +651,75 @@ static char* get_self(void)
     }
     return path;
 }
+#endif
 
+static bool isValidConfigDir(const string &dir)
+{
+    struct stat st;
+    if (stat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+        return false;
+    }
+    string paramsFile = dir + "/parameters/aug_cmdln_parameters.json";
+    return stat(paramsFile.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static string resolveConfigFromExePath(const string &exePath)
+{
+    string resolved = exePath;
+    char *real = realpath(exePath.c_str(), NULL);
+    if (real) {
+        resolved = real;
+        free(real);
+    }
+
+    string exeDir = ".";
+    string::size_type slash = resolved.find_last_of('/');
+    if (slash != string::npos) {
+        exeDir = (slash == 0) ? "/" : resolved.substr(0, slash);
+    }
+
+    string parentDir = exeDir;
+    string::size_type pslash = exeDir.find_last_of('/');
+    if (pslash != string::npos) {
+        parentDir = (pslash == 0) ? "/" : exeDir.substr(0, pslash);
+    }
+
+    vector<string> candidates;
+    candidates.push_back(exeDir + "/config");
+    candidates.push_back(parentDir + "/config");
+    candidates.push_back(parentDir + "/share/briardgene/config");
+    candidates.push_back(parentDir + "/repo/config");
+
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        if (isValidConfigDir(candidates[i])) {
+            return candidates[i];
+        }
+    }
+    return parentDir + "/config";
+}
 
 string findLocationOfSelfBinary()
 {
     string self;
 
 #ifdef __APPLE__
-    char path[16384];
-    uint32_t size = static_cast<uint32_t>(sizeof(path));
-    if (_NSGetExecutablePath(path, &size) == 0) {
-        self = path;
+    uint32_t size = 0;
+    _NSGetExecutablePath(NULL, &size);
+    if (size == 0) {
+        throw ProjectError("Could not determine binary path on macOS.\nPlease specify environment variable or parameter " CFGPATH_KEY ".");
+    }
+    vector<char> path(size);
+    if (_NSGetExecutablePath(path.data(), &size) == 0) {
+        self = resolveConfigFromExePath(string(path.data()));
     } else {
-        throw ProjectError("Could not determine binary path. Buffer too small?");
-        // need to program workaround with new/free.\n";
+        throw ProjectError("Could not determine binary path on macOS.\nPlease specify environment variable or parameter " CFGPATH_KEY ".");
     }
 #else // LINUX
     char *path = get_self();
-    ssize_t pos = 0;
-    if (path) {
-        pos = strlen(path);
-    }
-    if (pos > 0) {
-        self = string(path);
+    if (path && path[0] != '\0') {
+        string exePath(path);
         free(path);
-        pos = self.find_last_of("/");
-        if (pos>0) {
-            pos = self.find_last_of("/", pos-1);
-        }
-        if (pos >= 0) {
-            self.resize(pos);
-        }
-        self += "/config";
+        self = resolveConfigFromExePath(exePath);
     } else {
         free(path);
         throw ProjectError("/proc/self/exe not found.\nPlease specify environment variable or parameter " CFGPATH_KEY ".");

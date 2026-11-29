@@ -1,6 +1,9 @@
 #
 # Makefile for Augustus
 #
+# Modification notice (Artistic License Section 3):
+#   2026-11-29 | BriardGene 0.1.0rc1 (Kairyu Bio) | Added briardgene-augustus target
+#              | and clean rules while preserving upstream augustus build and flags.
 include ../common.mk
 
 CXX ?= g++
@@ -88,7 +91,13 @@ all: $(OBJS) $(TOBJS) $(DUMOBJS) $(PROGR) info
 
 augustus: augustus.cc $(OBJS) $(DUMOBJS)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $(INCLS) -o $@ $^ $(LDLIBS)
+	mkdir -p ../bin
 	cp -f augustus ../bin/
+
+briardgene-augustus: augustus
+	cp -f augustus briardgene-augustus
+	mkdir -p ../bin
+	cp -f briardgene-augustus ../bin/
 
 etraining: etraining.cc $(TOBJS) $(OBJS)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $(INCLS) -o $@ $^ $(LDLIBS)
@@ -130,13 +139,13 @@ info:
 	echo "$(CXXFLAGS) $(CPPFLAGS)" > $(INFO)
 
 clean:
-	rm -f ../bin/* $(PROGR) $(OBJS) $(DUMOBJS) $(TOBJS) pp_fastBlockSearcher.o $(INFO)
+	rm -f ../bin/* $(PROGR) briardgene-augustus $(OBJS) $(DUMOBJS) $(TOBJS) pp_fastBlockSearcher.o $(INFO)
 	cd googletest && ${MAKE} clean
 	cd unittests && ${MAKE} clean
 
 # as clean, but the programs of auxprogs in ../bin are kept (used by make pgo, which builds only src)
 clean-keep-auxprogs:
-	rm -f $(addprefix ../bin/,$(PROGR) espoca) $(PROGR) $(OBJS) $(DUMOBJS) $(TOBJS) pp_fastBlockSearcher.o $(INFO)
+	rm -f $(addprefix ../bin/,$(PROGR) briardgene-augustus briardgene espoca) $(PROGR) briardgene-augustus $(OBJS) $(DUMOBJS) $(TOBJS) pp_fastBlockSearcher.o $(INFO)
 	cd unittests && ${MAKE} clean
 
 tidy: clean

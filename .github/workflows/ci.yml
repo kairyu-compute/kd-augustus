@@ -1,0 +1,94 @@
+name: BriardGene CI
+
+on:
+  push:
+    branches: ["main", "release/*"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04-arm, ubuntu-24.04]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout BriardGene (with pinned upstream v3.6.0 commit)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install build dependencies (Linux, no Boost or MySQL)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential python3
+
+      - name: Verify Artistic License, THIRD_PARTY_NOTICES.md, and untouched HMM/CRF core
+        run: |
+          UPSTREAM_TREE="838f301201a1d27bed2dec1d2c407a630806fba8"
+          test "$(git rev-parse upstream-v3.6.0^{tree})" = "${UPSTREAM_TREE}"
+          grep -q "Artistic License" src/LICENSE.TXT
+          test -z "$(git diff upstream-v3.6.0 -- src/LICENSE.TXT)"
+          test -f THIRD_PARTY_NOTICES.md
+          test -z "$(git diff upstream-v3.6.0 -- \
+            src/augustus.cc src/exonmodel.cc src/intronmodel.cc src/utrmodel.cc \
+            src/igenicmodel.cc src/namgene.cc src/gene.cc src/statemodel.cc \
+            src/vitmatrix.cc src/mea.cc src/lldouble.cc src/ncmodel.cc)"
+          echo "Verified verbatim v3.6.0 tree (${UPSTREAM_TREE}), Artistic License, and zero diffs in HMM/CRF core."
+
+      - name: Build stock AUGUSTUS v3.6.0 baseline from pinned upstream tree
+        run: |
+          rm -rf /tmp/stock-augustus-src
+          mkdir -p /tmp/stock-augustus-src/bin
+          git archive upstream-v3.6.0 | tar -x -C /tmp/stock-augustus-src
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            NCPU="$(sysctl -n hw.ncpu)"
+            CXX_BIN=clang++
+          else
+            NCPU="$(nproc)"
+            CXX_BIN=g++
+          fi
+          make -C /tmp/stock-augustus-src/src \
+            CXX="${CXX_BIN}" \
+            COMPGENEPRED=false \
+            SQLITE=false \
+            MYSQL=false \
+            ZIPINPUT=false \
+            -j"${NCPU}" augustus
+          cp /tmp/stock-augustus-src/bin/augustus /tmp/stock-augustus
+          AUGUSTUS_CONFIG_PATH="${PWD}/config" /tmp/stock-augustus --version
+
+      - name: Build BriardGene 0.1.0rc1 (-O3, portable, no Boost or MySQL)
+        run: |
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            NCPU="$(sysctl -n hw.ncpu)"
+            CXX_BIN=clang++
+          else
+            NCPU="$(nproc)"
+            CXX_BIN=g++
+          fi
+          make clean-briardgene
+          make CXX="${CXX_BIN}" -j"${NCPU}" briardgene
+          env -u AUGUSTUS_CONFIG_PATH ./bin/briardgene --version
+          env -u AUGUSTUS_CONFIG_PATH ./bin/briardgene-augustus --version
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            otool -L ./bin/briardgene-augustus | tee /tmp/linkage.txt
+          else
+            ldd ./bin/briardgene-augustus | tee /tmp/linkage.txt
+          fi
+          if grep -iE 'boost|mysql|sqlite|gsl|lpsolve' /tmp/linkage.txt; then
+            echo "ERROR: Unexpected optional library linked into portable briardgene-augustus"
+            exit 1
+          fi
+
+      - name: Run differential parity suite (0 diffs vs stock AUGUSTUS v3.6.0)
+        run: |
+          python3 tests/ci_briardgene_parity.py \
+            --stock /tmp/stock-augustus \
+            --briardgene ./bin/briardgene \
+            --config ./config
